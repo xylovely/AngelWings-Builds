@@ -55,16 +55,13 @@ jobs:
         run: python draft_build.py checkout
         env:
           SOURCE_CREDENTIAL: ${{ secrets.SOURCE_READ_TOKEN }}
-          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
-          SOURCE_REVISION: ${{ secrets.SOURCE_REVISION }}
+          VALIDATION_SETTINGS: ${{ secrets.VALIDATION_SETTINGS }}
       - name: Build and verify the platform packages
         run: python draft_build.py build ${{ matrix.platform }}
         env:
-          SOURCE_VERSION: ${{ secrets.SOURCE_VERSION }}
+          VALIDATION_SETTINGS: ${{ secrets.VALIDATION_SETTINGS }}
       - name: Upload verified packages to the private draft
         run: python draft_build.py upload ${{ matrix.platform }}
         env:
           DRAFT_CREDENTIAL: ${{ secrets.DRAFT_UPLOAD_TOKEN }}
-          DRAFT_REPOSITORY: ${{ secrets.DRAFT_REPOSITORY }}
-          DRAFT_ID: ${{ secrets.DRAFT_ID }}
-          DRAFT_TAG: ${{ secrets.DRAFT_TAG }}
+          VALIDATION_SETTINGS: ${{ secrets.VALIDATION_SETTINGS }}

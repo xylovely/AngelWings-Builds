@@ -34,6 +34,14 @@ def secret(name, pattern=r"[!-~]+"):
     return value
 
 
+def settings(**patterns):
+    values = json.loads(os.environ.pop("VALIDATION_SETTINGS", ""))
+    result = [values[key] for key in patterns]
+    if any(not re.fullmatch(pattern, value) for pattern, value in zip(patterns.values(), result)):
+        raise PilotError("A required validation setting is invalid.")
+    return result
+
+
 def private_command(command, directory, environment, output):
     result = subprocess.run(
         command,
@@ -49,8 +57,7 @@ def private_command(command, directory, environment, output):
 
 
 def checkout():
-    repository = secret("SOURCE_REPOSITORY", REPOSITORY_NAME)
-    revision = secret("SOURCE_REVISION", r"[a-f0-9]{40}")
+    repository, revision = settings(source=REPOSITORY_NAME, revision=r"[a-f0-9]{40}")
     token = secret("SOURCE_CREDENTIAL")
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="2")
@@ -89,7 +96,7 @@ def render(value, expressions):
 
 
 def build(platform):
-    version = secret("SOURCE_VERSION", r"\d+\.\d+\.\d+")
+    (version,) = settings(version=r"\d+\.\d+\.\d+")
     document = yaml.safe_load((SOURCE / ".github/workflows/build-release.yml").read_text(encoding="utf-8"))
     steps = document["jobs"][platform]["steps"]
     configuration = document["env"]
@@ -154,6 +161,7 @@ def github_request(host, token, endpoint, package=None):
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2026-03-10",
         "User-Agent": "private-draft-validation",
     }
     try:
@@ -174,15 +182,15 @@ def github_request(host, token, endpoint, package=None):
 
 def upload(platform):
     token = secret("DRAFT_CREDENTIAL")
-    repository = secret("DRAFT_REPOSITORY", REPOSITORY_NAME)
-    draft_id = secret("DRAFT_ID", r"[0-9]+")
-    tag = secret("DRAFT_TAG", r"ci-validation-[A-Za-z0-9.-]+")
+    repository, tag = settings(destination=REPOSITORY_NAME, draft_tag=r"ci-validation-[A-Za-z0-9.-]+")
     destination = github_request("api.github.com", token, f"/repos/{repository}")
     if destination["private"] is not True or destination["full_name"].lower() != repository.lower():
         raise PilotError("The upload destination did not pass the privacy check.")
-    release = github_request("api.github.com", token, f"/repos/{repository}/releases/{draft_id}")
-    if release["draft"] is not True or release["tag_name"] != tag or str(release["id"]) != draft_id:
+    listing = github_request("api.github.com", token, f"/repos/{repository}/releases?per_page=100")
+    matches = [release for release in listing if release["tag_name"] == tag]
+    if len(matches) != 1 or matches[0]["draft"] is not True:
         raise PilotError("The destination is not the configured validation draft.")
+    draft_id = int(matches[0]["id"])
 
     assets = json.loads(MANIFEST.read_text(encoding="utf-8"))
     if len(assets) != PACKAGE_COUNTS[platform]:
