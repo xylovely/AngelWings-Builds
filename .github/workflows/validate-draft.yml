@@ -1,0 +1,70 @@
+name: Private draft build validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: private-draft-validation
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'xylovely/AngelWings-Builds' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor == 'xylovely' &&
+      github.triggering_actor == 'xylovely'
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows
+            runner: windows-latest
+          - platform: macos
+            runner: macos-latest
+          - platform: android
+            runner: ubuntu-latest
+          - platform: ios
+            runner: macos-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install workflow parser
+        run: python -m pip install --disable-pip-version-check PyYAML==6.0.3
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        if: matrix.platform == 'android' || matrix.platform == 'ios'
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          channel: stable
+          cache: false
+          pub-cache: false
+      - name: Check out the pinned private snapshot
+        run: python draft_build.py checkout
+        env:
+          SOURCE_CREDENTIAL: ${{ secrets.SOURCE_READ_TOKEN }}
+          SOURCE_REPOSITORY: ${{ secrets.SOURCE_REPOSITORY }}
+          SOURCE_REVISION: ${{ secrets.SOURCE_REVISION }}
+      - name: Build and verify the platform packages
+        run: python draft_build.py build ${{ matrix.platform }}
+        env:
+          SOURCE_VERSION: ${{ secrets.SOURCE_VERSION }}
+      - name: Upload verified packages to the private draft
+        run: python draft_build.py upload ${{ matrix.platform }}
+        env:
+          DRAFT_CREDENTIAL: ${{ secrets.DRAFT_UPLOAD_TOKEN }}
+          DRAFT_REPOSITORY: ${{ secrets.DRAFT_REPOSITORY }}
+          DRAFT_ID: ${{ secrets.DRAFT_ID }}
+          DRAFT_TAG: ${{ secrets.DRAFT_TAG }}
