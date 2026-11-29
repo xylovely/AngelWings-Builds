@@ -2,6 +2,18 @@ name: Private draft build validation
 
 on:
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Build all platforms or retry one failed platform
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - windows
+          - macos
+          - android
+          - ios
 
 permissions:
   contents: read
@@ -18,20 +30,12 @@ jobs:
       github.actor == 'xylovely' &&
       github.triggering_actor == 'xylovely'
     name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || matrix.platform == 'android' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows
-            runner: windows-latest
-          - platform: macos
-            runner: macos-latest
-          - platform: android
-            runner: ubuntu-latest
-          - platform: ios
-            runner: macos-latest
+        platform: ${{ fromJSON(inputs.platform == 'all' && '["windows","macos","android","ios"]' || format('["{0}"]', inputs.platform)) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

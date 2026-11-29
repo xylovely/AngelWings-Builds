@@ -53,7 +53,7 @@ def private_command(command, directory, environment, output):
         check=False,
     )
     if result.returncode:
-        raise PilotError("A private command failed. Command output was withheld.")
+        raise PilotError(f"A private command exited with code {result.returncode}. Command output was withheld.")
 
 
 def checkout():
@@ -111,6 +111,13 @@ def build(platform):
     ):
         raise PilotError("The source build settings are unsupported.")
 
+    bash = "bash"
+    if os.name == "nt":
+        git_bash = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
+        if not git_bash.is_file():
+            raise PilotError("The Windows runner is missing Git for Windows Bash.")
+        bash = str(git_bash)
+
     # The selected private workflow supplies the package list and platform commands.
     # Its Actions, including artifact upload and checkout, are handled here instead.
     path_specs = [step["with"]["path"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
@@ -144,7 +151,7 @@ def build(platform):
             command = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
         else:
             script.write_text(body, encoding="utf-8", newline="\n")
-            command = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", str(script).replace("\\", "/")]
+            command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", script.as_posix()]
         with (TEMP / "build-output.log").open("ab") as output:
             private_command(command, directory, environment, output)
 
