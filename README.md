@@ -5,7 +5,9 @@ pushed. The workflow verifies the encrypted request against the source tag and
 default branch, then creates or reuses a release draft for that revision.
 Windows, macOS, Android, and iOS jobs upload verified packages directly to the
 private draft. Tag pushes use development signing. A manual production request
-has to come from the trusted dispatcher and include all four platforms.
+has to come from the trusted dispatcher and include all four platforms. The
+production workflow runs analysis and tests in parallel with packaging and
+requires both to pass before publishing.
 
 GitHub Apps grant access to one repository each and issue short-lived tokens.
 Compiler output stays on the runner, and the workflow does not create Actions

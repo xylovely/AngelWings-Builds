@@ -86,13 +86,13 @@ jobs:
     needs: prepare
     if: ${{ !inputs.verify_only }}
     name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || matrix.platform == 'android' && 'ubuntu-latest' || 'macos-latest' }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || (matrix.platform == 'android' || matrix.platform == 'analyze') && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
     environment: ${{ inputs.production && 'production' || 'draft' }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.platform == 'all' && '["windows","macos","android","ios"]' || format('["{0}"]', inputs.platform)) }}
+        platform: ${{ fromJSON(inputs.platform == 'all' && (inputs.production && '["windows","macos","android","ios","analyze"]' || '["windows","macos","android","ios"]') || format('["{0}"]', inputs.platform)) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -131,7 +131,11 @@ jobs:
         run: python draft_build.py checkout
         env:
           SOURCE_CREDENTIAL: ${{ steps.source-token.outputs.token }}
+      - name: Analyze and test the production source
+        if: matrix.platform == 'analyze'
+        run: python draft_build.py analyze
       - name: Build and verify the platform packages
+        if: matrix.platform != 'analyze'
         run: python draft_build.py build ${{ matrix.platform }}
         env:
           RELEASE_READ_TOKEN: ${{ inputs.production && secrets.RELEASE_READ_TOKEN || '' }}
@@ -141,6 +145,7 @@ jobs:
           ANDROID_KEY_ALIAS: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
           ANDROID_KEY_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
       - name: Obtain a private draft token
+        if: matrix.platform != 'analyze'
         id: draft-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
@@ -149,6 +154,7 @@ jobs:
           repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
           permission-contents: write
       - name: Upload verified packages to the private draft
+        if: matrix.platform != 'analyze'
         run: python draft_build.py upload ${{ matrix.platform }}
         env:
           DRAFT_CREDENTIAL: ${{ steps.draft-token.outputs.token }}

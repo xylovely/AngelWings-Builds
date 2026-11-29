@@ -266,23 +266,19 @@ def finish_windows_dependency(directory, environment, output):
     private_command([str(target), "-v"], directory, environment, output)
 
 
-def build(platform):
+def load_private_workflow():
     import yaml
 
     request = settings()
-    production = request["production"]
-    release_values = production_settings(request, platform) if production else {}
     workflow = SOURCE / ".github/workflows/private-build-release.yml"
     if not workflow.is_file():
         workflow = workflow.with_name("build-release.yml")
     document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
-    job = document["jobs"][platform]
-    steps = job["steps"]
     configuration = document["env"]
     expressions = {
         "needs.meta.outputs.version": request["version"],
         "needs.meta.outputs.build": request["build"],
-        "needs.meta.outputs.publish": str(production).lower(),
+        "needs.meta.outputs.publish": str(request["production"]).lower(),
         "needs.meta.outputs.publish == 'true' && vars.ANDROID_RELEASE_CERT_SHA256 || ''": "",
         "env.MIHOMO_REPO": str(configuration["MIHOMO_REPO"]),
         "env.MIHOMO_VERSION": str(configuration["MIHOMO_VERSION"]),
@@ -291,13 +287,28 @@ def build(platform):
         r"v\d+\.\d+\.\d+", expressions["env.MIHOMO_VERSION"]
     ):
         raise PilotError("The source build settings are unsupported.")
+    return request, document["jobs"], expressions
 
-    bash = "bash"
-    if os.name == "nt":
-        git_bash = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
-        if not git_bash.is_file():
-            raise PilotError("The Windows runner is missing Git for Windows Bash.")
-        bash = str(git_bash)
+
+def analyze():
+    request, jobs, expressions = load_private_workflow()
+    if not request["production"]:
+        raise PilotError("A production request is required to run release analysis.")
+    run_steps = [step for step in jobs["analyze"]["steps"] if "run" in step]
+    if not run_steps:
+        raise PilotError("The private workflow did not define release analysis commands.")
+    step_environments = [
+        {key: render(value, expressions) for key, value in step.get("env", {}).items()} for step in run_steps
+    ]
+    run_private_steps("analyze", run_steps, step_environments, expressions, {})
+
+
+def build(platform):
+    request, jobs, expressions = load_private_workflow()
+    production = request["production"]
+    release_values = production_settings(request, platform) if production else {}
+    job = jobs[platform]
+    steps = job["steps"]
 
     # The selected private workflow supplies the package list and platform commands.
     # Its Actions, including artifact upload and checkout, are handled here instead.
@@ -314,10 +325,10 @@ def build(platform):
         context = "vars" if key == "ANDROID_RELEASE_CERT_SHA256" else "secrets"
         env_expressions[f"needs.meta.outputs.publish == 'true' && {context}.{key} || ''"] = value
     job_environment = {key: render(value, env_expressions) for key, value in job.get("env", {}).items()}
-    if production and platform == "android":
-        # Run the tagged analysis and tests once, without giving them signing credentials.
-        steps = document["jobs"]["analyze"]["steps"] + steps
     run_steps = [step for step in steps if "run" in step]
+    if production and platform == "android":
+        # Tagged workflows can contain an older apksigner output parser.
+        run_steps = [step for step in run_steps if step.get("name") != "Verify artifact"]
     step_environments = [
         {key: render(value, env_expressions) for key, value in step.get("env", {}).items()} for step in run_steps
     ]
@@ -326,10 +337,27 @@ def build(platform):
         if ({Path(asset).name for asset in assets} != production_package_names(request, platform)
                 or not any(required.items() <= environment.items() for environment in step_environments)):
             raise PilotError("The private workflow does not support this platform's production packages.")
+    run_private_steps(platform, run_steps, step_environments, expressions, job_environment)
+
+    for asset in assets:
+        path = SOURCE / asset
+        if not path.resolve().is_relative_to(SOURCE.resolve()) or not path.is_file() or not path.stat().st_size:
+            raise PilotError("A required platform package is missing.")
+    if production and platform == "android":
+        verify_android_package(SOURCE / assets[0], release_values["ANDROID_RELEASE_CERT_SHA256"],
+                               job_environment.get("ANDROID_PACKAGE_ABI"))
+    MANIFEST.write_text(json.dumps(assets), encoding="utf-8")
+    print("Platform packages verified.")
+
+
+def run_private_steps(platform, run_steps, step_environments, expressions, job_environment):
+    bash = "bash"
+    if os.name == "nt":
+        git_bash = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
+        if not git_bash.is_file():
+            raise PilotError("The Windows runner is missing Git for Windows Bash.")
+        bash = str(git_bash)
     for index, (step, step_environment) in enumerate(zip(run_steps, step_environments), start=1):
-        # Tagged workflows can contain an older apksigner output parser.
-        if production and platform == "android" and step.get("name") == "Verify artifact":
-            continue
         print(f"Executing private build step {index}.", flush=True)
         if "if" in step:
             raise PilotError("Conditional private build steps are unsupported in this validation.")
@@ -371,16 +399,6 @@ def build(platform):
             if failure_line:
                 print(f"Private shell command failed at line {int(failure_line[1])}.", flush=True)
             raise
-
-    for asset in assets:
-        path = SOURCE / asset
-        if not path.resolve().is_relative_to(SOURCE.resolve()) or not path.is_file() or not path.stat().st_size:
-            raise PilotError("A required platform package is missing.")
-    if production and platform == "android":
-        verify_android_package(SOURCE / assets[0], release_values["ANDROID_RELEASE_CERT_SHA256"],
-                               job_environment.get("ANDROID_PACKAGE_ABI"))
-    MANIFEST.write_text(json.dumps(assets), encoding="utf-8")
-    print("Platform packages verified.")
 
 
 def github_request(host, token, endpoint, *, package=None, data=None, method="GET", missing_ok=False):
@@ -667,6 +685,7 @@ def main():
         "verify-source": verify_source,
         "prepare-draft": prepare_draft,
         "checkout": checkout,
+        "analyze": analyze,
         "build": build,
         "upload": upload,
         "publish": publish,
