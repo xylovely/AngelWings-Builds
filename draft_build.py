@@ -35,6 +35,7 @@ GIT_SHA = r"[a-f0-9]{40}"
 RELEASE_TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:\+([1-9]\d*))?")
 SHA256 = r"[a-f0-9]{64}"
 PRODUCTION_LABEL = rf"Production source {GIT_SHA} / run [1-9]\d* / attempt [1-9]\d*"
+PRODUCTION_MANIFEST = re.compile(r"^<!-- production-build: (.+) -->$", re.MULTILINE)
 
 
 class PilotError(Exception):
@@ -436,8 +437,12 @@ def draft_assets(token, endpoint):
 
 
 def verified_asset(asset, label):
-    return (asset["state"] == "uploaded" and asset["label"] == label and asset["size"] > 0
+    return (asset["state"] == "uploaded" and (asset["label"] or "") == label and asset["size"] > 0
             and re.fullmatch(rf"sha256:{SHA256}", asset["digest"] or ""))
+
+
+def asset_metadata(asset):
+    return {field: asset[field] for field in ("id", "digest", "size")}
 
 
 def find_draft(token, request):
@@ -558,22 +563,34 @@ def publish():
     asset_endpoint = f"/repos/{repository}/releases/assets"
     expected = production_package_names(request)
     prefix, label = production_identity(request)
+    body = draft["body"] or ""
+    previous_marker = PRODUCTION_MANIFEST.search(body)
+    previous = json.loads(previous_marker[1]) if previous_marker else {}
+    previous_label = previous.get("label", "")
+    previous_assets = previous.get("assets", {})
+    source_label_prefix = f'Production source {request["revision"]} /'
+    if previous_marker and (not re.fullmatch(PRODUCTION_LABEL, previous_label)
+                            or not previous_label.startswith(source_label_prefix)):
+        raise PilotError("The private draft contains an invalid production manifest.")
+
     approved = {}
     obsolete = []
     for asset in draft_assets(token, endpoint):
         name, asset_label = asset["name"], asset["label"] or ""
         candidate = name.removeprefix(prefix)
-        if candidate in expected and verified_asset(asset, label):
+        recorded = (name in expected and verified_asset(asset, "")
+                    and previous_assets.get(name) == asset_metadata(asset))
+        if (candidate in expected and verified_asset(asset, label)) or (recorded and previous_label == label):
             if candidate in approved:
                 raise PilotError("A production package was staged more than once.")
             approved[candidate] = asset
             continue
-        if name in expected and verified_asset(asset, f'Source {request["revision"]}'):
+        if recorded or (name in expected and verified_asset(asset, f'Source {request["revision"]}')):
             obsolete.append(asset)
             continue
         stage = re.fullmatch(r"aw-production-([1-9]\d*)-([1-9]\d*)-(.+)", name)
         prior = re.fullmatch(PRODUCTION_LABEL, asset_label)
-        if (prior and asset_label.startswith(f'Production source {request["revision"]} /')
+        if (prior and asset_label.startswith(source_label_prefix)
                 and (name in expected or (stage and stage[3] in expected and
                      asset_label.endswith(f" / run {stage[1]} / attempt {stage[2]}")))):
             obsolete.append(asset)
@@ -584,26 +601,40 @@ def publish():
 
     for asset in obsolete:
         github_request("api.github.com", token, f'{asset_endpoint}/{int(asset["id"])}', method="DELETE")
+
+    # Record the verified packages before clearing labels so interrupted publication can resume.
+    metadata = {name: asset_metadata(asset) for name, asset in approved.items()}
+    manifest = {"label": label, "assets": metadata}
+    marker = f"<!-- production-build: {json.dumps(manifest, sort_keys=True)} -->"
+    if previous_marker is None or previous_marker[0] != marker:
+        if previous_marker is None:
+            body = f"{body.rstrip()}\n\n{marker}"
+        else:
+            body = body[:previous_marker.start()] + marker + body[previous_marker.end():]
+        saved = github_request("api.github.com", token, endpoint, method="PATCH", data={"body": body})
+        if saved["draft"] is not True or saved["body"] != body:
+            raise PilotError("The production manifest could not be saved to the private draft.")
+
     for name, asset in approved.items():
-        if asset["name"] != name:
+        if asset["name"] != name or asset["label"]:
             github_request(
                 "api.github.com", token, f'{asset_endpoint}/{int(asset["id"])}',
-                method="PATCH", data={"name": name, "label": label},
+                method="PATCH", data={"name": name, "label": ""},
             )
     final_draft = github_request("api.github.com", token, endpoint)
     final_assets = draft_assets(token, endpoint)
     if (final_draft["draft"] is not True or final_draft["tag_name"] != request["tag"]
             or final_draft["target_commitish"] != target
+            or final_draft["body"] != body
             or len(final_assets) != len(expected) or {asset["name"] for asset in final_assets} != expected
-            or any(not verified_asset(asset, label)
-                   or asset["digest"] != approved[asset["name"]]["digest"]
-                   or asset["size"] != approved[asset["name"]]["size"] for asset in final_assets)):
+            or any(not verified_asset(asset, "") or asset_metadata(asset) != metadata[asset["name"]]
+                   for asset in final_assets)):
         raise PilotError("The final attachments did not match the six verified production packages.")
     published = github_request(
         "api.github.com", token, endpoint, method="PATCH",
         data={
             "draft": False, "prerelease": False, "make_latest": "legacy",
-            "body": f"{release_marker(request)}\n\n"
+            "body": f"{release_marker(request)}\n{marker}\n\n"
                     "Verified Windows, macOS, Android, and iOS packages. "
                     "The Android APK uses the distribution certificate. The iOS IPA is for sideloading.",
         },
