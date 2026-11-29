@@ -1,4 +1,4 @@
-name: Build private release draft
+name: Build and verify private release
 
 on:
   workflow_dispatch:
@@ -7,6 +7,10 @@ on:
         description: Encrypted request from the source repository
         type: string
         required: true
+      production:
+        description: Use production signing and publish after all four platforms pass
+        type: boolean
+        default: false
       platform:
         description: Build all platforms or retry one platform
         type: choice
@@ -20,6 +24,12 @@ on:
 
 permissions:
   contents: read
+
+env:
+  REQUEST_PRODUCTION: ${{ inputs.production }}
+  REQUEST_PLATFORM: ${{ inputs.platform }}
+  VERIFY_ONLY: ${{ inputs.verify_only }}
+  DISPATCH_APP_SLUG: ${{ vars.DRAFT_DISPATCH_APP_SLUG }}
 
 concurrency:
   group: private-draft-build
@@ -78,6 +88,7 @@ jobs:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || matrix.platform == 'android' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
+    environment: ${{ inputs.production && 'production' || 'draft' }}
     strategy:
       fail-fast: false
       matrix:
@@ -122,6 +133,13 @@ jobs:
           SOURCE_CREDENTIAL: ${{ steps.source-token.outputs.token }}
       - name: Build and verify the platform packages
         run: python draft_build.py build ${{ matrix.platform }}
+        env:
+          RELEASE_READ_TOKEN: ${{ inputs.production && secrets.RELEASE_READ_TOKEN || '' }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ inputs.production && matrix.platform == 'android' && vars.ANDROID_RELEASE_CERT_SHA256 || '' }}
+          ANDROID_KEYSTORE_B64: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEYSTORE_B64 || '' }}
+          ANDROID_STORE_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_STORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
       - name: Obtain a private draft token
         id: draft-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
@@ -134,3 +152,32 @@ jobs:
         run: python draft_build.py upload ${{ matrix.platform }}
         env:
           DRAFT_CREDENTIAL: ${{ steps.draft-token.outputs.token }}
+
+  publish:
+    needs: [prepare, build]
+    if: success() && inputs.production
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read the encrypted production request
+        run: python draft_build.py initialize
+        env:
+          BUILD_REQUEST: ${{ inputs.request }}
+          BUILD_REQUEST_KEY: ${{ secrets.DRAFT_BUILD_REQUEST_KEY }}
+          SOURCE_REPOSITORY_NAME: ${{ secrets.DRAFT_BUILD_SOURCE_REPOSITORY }}
+          DESTINATION_REPOSITORY_NAME: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
+      - name: Obtain a private release token
+        id: release-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.DRAFT_UPLOAD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRAFT_UPLOAD_APP_PRIVATE_KEY }}
+          repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
+          permission-contents: write
+      - name: Verify the six private release assets and publish
+        run: python draft_build.py publish
+        env:
+          DRAFT_CREDENTIAL: ${{ steps.release-token.outputs.token }}
