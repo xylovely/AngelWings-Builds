@@ -150,10 +150,19 @@ def build(platform):
             script.write_text("$ErrorActionPreference = 'Stop'\n" + body, encoding="utf-8-sig")
             command = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
         else:
-            script.write_text(body, encoding="utf-8", newline="\n")
-            command = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", script.as_posix()]
-        with (TEMP / "build-output.log").open("ab") as output:
-            private_command(command, directory, environment, output)
+            trap = """trap 'printf "\\nPILOT_FAILURE_LINE=%d\\n" "$((LINENO - 1))" >&2' ERR"""
+            script.write_text(trap + "\n" + body, encoding="utf-8", newline="\n")
+            command = [bash, "--noprofile", "--norc", "-eE", "-o", "pipefail", script.as_posix()]
+        log = TEMP / f"build-step-{index}.log"
+        try:
+            with log.open("wb") as output:
+                private_command(command, directory, environment, output)
+        except PilotError:
+            # A line number is enough to locate a failing private shell command.
+            failure_line = re.search(rb"(?m)^PILOT_FAILURE_LINE=(\d{1,4})\r?$", log.read_bytes())
+            if failure_line:
+                print(f"Private shell command failed at line {int(failure_line[1])}.", flush=True)
+            raise
 
     for asset in assets:
         path = SOURCE / asset
