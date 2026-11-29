@@ -180,12 +180,14 @@ def build(platform):
     if not workflow.is_file():
         workflow = workflow.with_name("build-release.yml")
     document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
-    steps = document["jobs"][platform]["steps"]
+    job = document["jobs"][platform]
+    steps = job["steps"]
     configuration = document["env"]
     expressions = {
         "needs.meta.outputs.version": request["version"],
         "needs.meta.outputs.build": request["build"],
         "needs.meta.outputs.publish": "false",
+        "needs.meta.outputs.publish == 'true' && vars.ANDROID_RELEASE_CERT_SHA256 || ''": "",
         "env.MIHOMO_REPO": str(configuration["MIHOMO_REPO"]),
         "env.MIHOMO_VERSION": str(configuration["MIHOMO_VERSION"]),
     }
@@ -211,6 +213,7 @@ def build(platform):
     ) or len(set(assets)) != len(assets):
         raise PilotError("The private workflow's package list did not match this platform.")
 
+    job_environment = {key: render(value, expressions) for key, value in job.get("env", {}).items()}
     for index, step in enumerate((step for step in steps if "run" in step), start=1):
         print(f"Executing private build step {index}.", flush=True)
         if "if" in step:
@@ -221,6 +224,7 @@ def build(platform):
             if key not in {"GITHUB_TOKEN", "GH_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
                            "GITHUB_STEP_SUMMARY", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"}
         }
+        environment.update(job_environment)
         environment.update({key: render(value, expressions) for key, value in step.get("env", {}).items()})
         directory = (SOURCE / step.get("working-directory", ".")).resolve()
         if not directory.is_relative_to(SOURCE.resolve()):
