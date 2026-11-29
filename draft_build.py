@@ -210,7 +210,14 @@ def production_settings(request, platform):
     return values
 
 
-def verify_android_package(package, fingerprint):
+def verify_android_package(package, fingerprint, expected_abi):
+    abis = ("arm64-v8a", "armeabi-v7a", "x86_64")
+    libraries = ("libmihomo_exec.so", "libangelwings_vpn.so")
+    if expected_abi is not None:
+        if expected_abi != "arm64-v8a":
+            raise PilotError("The private workflow declared an unsupported Android ABI.")
+        abis = (expected_abi,)
+        libraries += ("libapp.so", "libflutter.so")
     sdk = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
     if not sdk:
         raise PilotError("The Android SDK was unavailable for certificate verification.")
@@ -229,12 +236,18 @@ def verify_android_package(package, fingerprint):
     if result.returncode or {certificate.lower() for certificate in certificates} != {fingerprint}:
         raise PilotError("The production APK did not match the configured Android release certificate.")
     required = {"assets/mihomo/GeoSite.dat", "assets/mihomo/geoip.metadb"}
-    required.update(f"lib/{abi}/{library}"
-                    for abi in ("arm64-v8a", "armeabi-v7a", "x86_64")
-                    for library in ("libmihomo_exec.so", "libangelwings_vpn.so"))
+    required.update(f"lib/{abi}/{library}" for abi in abis for library in libraries)
     with zipfile.ZipFile(package) as archive:
-        if not required <= set(archive.namelist()):
-            raise PilotError("The production APK is missing native libraries or data files.")
+        entries = set(archive.namelist())
+    if not required <= entries:
+        raise PilotError("The production APK is missing native libraries or data files.")
+    if expected_abi is not None:
+        native_library = re.compile(r"lib/([^/]+)/[^/]+\.so")
+        packaged_abis = {
+            match[1] for entry in entries if (match := native_library.fullmatch(entry))
+        }
+        if packaged_abis != {expected_abi}:
+            raise PilotError("The production APK contained native libraries for an unexpected ABI.")
     print("Android distribution certificate verified.")
 
 
@@ -362,7 +375,8 @@ def build(platform):
         if not path.resolve().is_relative_to(SOURCE.resolve()) or not path.is_file() or not path.stat().st_size:
             raise PilotError("A required platform package is missing.")
     if production and platform == "android":
-        verify_android_package(SOURCE / assets[0], release_values["ANDROID_RELEASE_CERT_SHA256"])
+        verify_android_package(SOURCE / assets[0], release_values["ANDROID_RELEASE_CERT_SHA256"],
+                               job_environment.get("ANDROID_PACKAGE_ABI"))
     MANIFEST.write_text(json.dumps(assets), encoding="utf-8")
     print("Platform packages verified.")
 
