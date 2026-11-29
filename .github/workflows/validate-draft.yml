@@ -1,34 +1,80 @@
-name: Private draft build validation
+name: Build private release draft
 
 on:
   workflow_dispatch:
     inputs:
+      request:
+        description: Encrypted request from the source repository
+        type: string
+        required: true
       platform:
-        description: Build all platforms or retry one failed platform
+        description: Build all platforms or retry one platform
         type: choice
         required: true
         default: all
-        options:
-          - all
-          - windows
-          - macos
-          - android
-          - ios
+        options: [all, windows, macos, android, ios]
+      verify_only:
+        description: Check the installation and source reference without building
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: private-draft-validation
-  cancel-in-progress: false
+  group: private-draft-build
+  queue: max
 
 jobs:
-  build:
+  prepare:
     if: >-
       github.repository == 'xylovely/AngelWings-Builds' &&
       github.ref == 'refs/heads/main' &&
-      github.actor == 'xylovely' &&
-      github.triggering_actor == 'xylovely'
+      (github.actor == github.repository_owner ||
+       github.actor == format('{0}[bot]', vars.DRAFT_DISPATCH_APP_SLUG)) &&
+      (github.triggering_actor == github.repository_owner || github.triggering_actor == github.actor)
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Read the encrypted request
+        run: python draft_build.py initialize
+        env:
+          BUILD_REQUEST: ${{ inputs.request }}
+          BUILD_REQUEST_KEY: ${{ secrets.DRAFT_BUILD_REQUEST_KEY }}
+          SOURCE_REPOSITORY_NAME: ${{ secrets.DRAFT_BUILD_SOURCE_REPOSITORY }}
+          DESTINATION_REPOSITORY_NAME: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
+      - name: Obtain a source-read token
+        id: source-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.DRAFT_SOURCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRAFT_SOURCE_APP_PRIVATE_KEY }}
+          repositories: ${{ secrets.DRAFT_BUILD_SOURCE_REPOSITORY }}
+          permission-contents: read
+      - name: Verify the source tag points to a commit on the default branch
+        run: python draft_build.py verify-source
+        env:
+          SOURCE_CREDENTIAL: ${{ steps.source-token.outputs.token }}
+      - name: Obtain a private draft token
+        id: draft-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.DRAFT_UPLOAD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRAFT_UPLOAD_APP_PRIVATE_KEY }}
+          repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
+          permission-contents: write
+      - name: Verify the private destination or prepare the release draft
+        run: python draft_build.py prepare-draft
+        env:
+          DRAFT_CREDENTIAL: ${{ steps.draft-token.outputs.token }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+
+  build:
+    needs: prepare
+    if: ${{ !inputs.verify_only }}
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || matrix.platform == 'android' && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
@@ -55,17 +101,36 @@ jobs:
           channel: stable
           cache: false
           pub-cache: false
-      - name: Check out the pinned private snapshot
+      - name: Read the encrypted request
+        run: python draft_build.py initialize
+        env:
+          BUILD_REQUEST: ${{ inputs.request }}
+          BUILD_REQUEST_KEY: ${{ secrets.DRAFT_BUILD_REQUEST_KEY }}
+          SOURCE_REPOSITORY_NAME: ${{ secrets.DRAFT_BUILD_SOURCE_REPOSITORY }}
+          DESTINATION_REPOSITORY_NAME: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
+      - name: Obtain a source-read token
+        id: source-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.DRAFT_SOURCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRAFT_SOURCE_APP_PRIVATE_KEY }}
+          repositories: ${{ secrets.DRAFT_BUILD_SOURCE_REPOSITORY }}
+          permission-contents: read
+      - name: Check out the verified private snapshot
         run: python draft_build.py checkout
         env:
-          SOURCE_CREDENTIAL: ${{ secrets.SOURCE_READ_TOKEN }}
-          VALIDATION_SETTINGS: ${{ secrets.VALIDATION_SETTINGS }}
+          SOURCE_CREDENTIAL: ${{ steps.source-token.outputs.token }}
       - name: Build and verify the platform packages
         run: python draft_build.py build ${{ matrix.platform }}
-        env:
-          VALIDATION_SETTINGS: ${{ secrets.VALIDATION_SETTINGS }}
+      - name: Obtain a private draft token
+        id: draft-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.DRAFT_UPLOAD_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DRAFT_UPLOAD_APP_PRIVATE_KEY }}
+          repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
+          permission-contents: write
       - name: Upload verified packages to the private draft
         run: python draft_build.py upload ${{ matrix.platform }}
         env:
-          DRAFT_CREDENTIAL: ${{ secrets.DRAFT_UPLOAD_TOKEN }}
-          VALIDATION_SETTINGS: ${{ secrets.VALIDATION_SETTINGS }}
+          DRAFT_CREDENTIAL: ${{ steps.draft-token.outputs.token }}

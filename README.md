@@ -1,10 +1,11 @@
-# AngelWings build validation
+# AngelWings draft builds
 
-This repository contains the manual workflow for a four-platform build validation.
-Each job checks out the same pinned private source revision at run time, executes
-its platform build and package checks, and uploads the files directly to a
-pre-created private release draft. The workflow has no publication step.
+The private source repository dispatches this workflow when a version tag is
+pushed. The workflow verifies the encrypted request against the source tag and
+default branch, then creates or reuses a release draft for that revision.
+Windows, macOS, Android, and iOS jobs upload verified packages directly to the
+private draft. It has no publication step.
 
-The Android package uses the build's development signing fallback. Production
-signing and app download credentials are excluded. Compiler output stays on the
+GitHub Apps grant access to one repository each and issue short-lived tokens.
+The Android package uses development signing. Compiler output stays on the
 runner, and the workflow does not create Actions artifacts or caches.

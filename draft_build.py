@@ -1,4 +1,4 @@
-"""Run this validation without printing private workflow output or uploading Actions artifacts."""
+"""Build a verified version and upload its packages to a private release draft."""
 
 import argparse
 import base64
@@ -12,9 +12,7 @@ import subprocess
 import sys
 import zipfile
 from pathlib import Path
-from urllib.parse import urlencode
-
-import yaml
+from urllib.parse import quote, urlencode
 
 
 PACKAGE_COUNTS = {"windows": 2, "macos": 2, "android": 1, "ios": 1}
@@ -22,7 +20,10 @@ REPOSITORY_NAME = r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"
 TEMP = Path(os.environ.get("RUNNER_TEMP", "."))
 SOURCE = TEMP / "private-build-source"
 MANIFEST = TEMP / "private-package-manifest.json"
+SETTINGS = TEMP / "private-release-build.json"
 EXPRESSION = re.compile(r"\$\{\{\s*(.*?)\s*\}\}", re.DOTALL)
+GIT_SHA = r"[a-f0-9]{40}"
+RELEASE_TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:\+([1-9]\d*))?")
 
 
 class PilotError(Exception):
@@ -36,12 +37,72 @@ def secret(name, pattern=r"[!-~]+"):
     return value
 
 
-def settings(**patterns):
-    values = json.loads(os.environ.pop("VALIDATION_SETTINGS", ""))
-    result = [values[key] for key in patterns]
-    if any(not re.fullmatch(pattern, value) for pattern, value in zip(patterns.values(), result)):
-        raise PilotError("A required validation setting is invalid.")
-    return result
+def initialize():
+    source = secret("SOURCE_REPOSITORY_NAME", r"[A-Za-z0-9_.-]+")
+    destination = secret("DESTINATION_REPOSITORY_NAME", r"[A-Za-z0-9_.-]+")
+    owner = secret("GITHUB_REPOSITORY_OWNER", r"[A-Za-z0-9-]+")
+    decoded = subprocess.run(
+        ["node", str(Path(__file__).with_name("open_build_request.mjs"))],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+    if decoded.returncode:
+        raise PilotError("The encrypted build request could not be verified.")
+    payload = json.loads(decoded.stdout)
+    tag = RELEASE_TAG.fullmatch(payload["tag"])
+    revision = payload["commit"]
+    if tag is None or not re.fullmatch(GIT_SHA, revision) or source == destination:
+        raise PilotError("The encrypted build request is invalid.")
+    request = {
+        "source": f"{owner}/{source}",
+        "destination": f"{owner}/{destination}",
+        "revision": revision,
+        "tag": tag[0],
+        "version": tag[1],
+        "build": tag[2] or "1",
+    }
+    descriptor = os.open(SETTINGS, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+        json.dump(request, output)
+    print("Encrypted build request verified.")
+
+
+def settings():
+    return json.loads(SETTINGS.read_text(encoding="utf-8"))
+
+
+def private_repository(token, repository):
+    metadata = github_request("api.github.com", token, f"/repos/{repository}")
+    if metadata["private"] is not True or metadata["full_name"].lower() != repository.lower():
+        raise PilotError("The configured repository did not pass the privacy check.")
+    return metadata
+
+
+def verify_source():
+    token = secret("SOURCE_CREDENTIAL")
+    request = settings()
+    repository = request["source"]
+    meta = private_repository(token, repository)
+    tag = quote(request["tag"], safe="")
+    revision = request["revision"]
+    ref = github_request("api.github.com", token, f"/repos/{repository}/git/ref/tags/{tag}")["object"]
+    for _ in range(5):
+        if ref["type"] != "tag":
+            break
+        tag_sha = ref["sha"]
+        if not re.fullmatch(GIT_SHA, tag_sha):
+            raise PilotError("The annotated tag is invalid.")
+        ref = github_request("api.github.com", token, f"/repos/{repository}/git/tags/{tag_sha}")["object"]
+    if ref["type"] != "commit" or ref["sha"] != revision:
+        raise PilotError("The source tag no longer points to the requested commit.")
+    default_branch = quote(meta["default_branch"], safe="")
+    comparison = github_request(
+        "api.github.com", token, f"/repos/{repository}/compare/{revision}...{default_branch}?per_page=1"
+    )
+    if comparison["status"] not in {"ahead", "identical"}:
+        raise PilotError("The tagged commit is outside the source repository's default branch.")
+    print("Private source tag and commit verified.")
 
 
 def private_command(command, directory, environment, output):
@@ -59,7 +120,8 @@ def private_command(command, directory, environment, output):
 
 
 def checkout():
-    repository, revision = settings(source=REPOSITORY_NAME, revision=r"[a-f0-9]{40}")
+    request = settings()
+    repository, revision = request["source"], request["revision"]
     token = secret("SOURCE_CREDENTIAL")
     auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
     git_env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_CONFIG_COUNT="2")
@@ -73,7 +135,7 @@ def checkout():
     with (TEMP / "checkout-output.log").open("wb") as output:
         private_command(["git", "init", "--quiet"], SOURCE, os.environ, output)
         private_command(
-            ["git", "fetch", "--no-tags", "--depth=1", f"https://github.com/{repository}.git", revision],
+            ["git", "fetch", "--no-tags", "--depth=1", f"https://github.com/{repository}.git", "refs/tags/" + request["tag"]],
             SOURCE,
             git_env,
             output,
@@ -111,13 +173,19 @@ def finish_windows_dependency(directory, environment, output):
 
 
 def build(platform):
-    (version,) = settings(version=r"\d+\.\d+\.\d+")
-    document = yaml.safe_load((SOURCE / ".github/workflows/build-release.yml").read_text(encoding="utf-8"))
+    import yaml
+
+    request = settings()
+    workflow = SOURCE / ".github/workflows/private-build-release.yml"
+    if not workflow.is_file():
+        workflow = workflow.with_name("build-release.yml")
+    document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
     steps = document["jobs"][platform]["steps"]
     configuration = document["env"]
     expressions = {
-        "needs.meta.outputs.version": version,
-        "needs.meta.outputs.build": "1",
+        "needs.meta.outputs.version": request["version"],
+        "needs.meta.outputs.build": request["build"],
+        "needs.meta.outputs.publish": "false",
         "env.MIHOMO_REPO": str(configuration["MIHOMO_REPO"]),
         "env.MIHOMO_VERSION": str(configuration["MIHOMO_VERSION"]),
     }
@@ -192,70 +260,143 @@ def build(platform):
     print("Platform packages verified.")
 
 
-def github_request(host, token, endpoint, package=None):
+def github_request(host, token, endpoint, *, package=None, data=None):
     connection = http.client.HTTPSConnection(host, timeout=180)
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2026-03-10",
-        "User-Agent": "private-draft-validation",
+        "User-Agent": "private-draft-build",
     }
     try:
-        if package is None:
-            connection.request("GET", endpoint, headers=headers)
-        else:
+        if package is not None:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(package.stat().st_size)})
-            with package.open("rb") as data:
-                connection.request("POST", endpoint, body=data, headers=headers)
+            with package.open("rb") as contents:
+                connection.request("POST", endpoint, body=contents, headers=headers)
+            expected = 201
+        elif data is not None:
+            headers["Content-Type"] = "application/json"
+            connection.request("POST", endpoint, body=json.dumps(data).encode(), headers=headers)
+            expected = 201
+        else:
+            connection.request("GET", endpoint, headers=headers)
+            expected = 200
         with connection.getresponse() as response:
-            expected = 200 if package is None else 201
             if response.status != expected:
-                raise PilotError(f"Private destination API returned HTTP {response.status}.")
+                raise PilotError(f"The private GitHub API returned HTTP {response.status}.")
             return json.load(response)
     finally:
         connection.close()
 
 
+def release_marker(request):
+    return f'<!-- draft-build-source:{request["revision"]} -->'
+
+
+def find_draft(token, request):
+    repository, tag = request["destination"], request["tag"]
+    page = 1
+    while True:
+        releases = github_request("api.github.com", token, f"/repos/{repository}/releases?per_page=100&page={page}")
+        matches = [release for release in releases if release["tag_name"] == tag]
+        if matches:
+            if len(matches) != 1 or matches[0]["draft"] is not True:
+                raise PilotError("The release tag is already in use outside the build draft.")
+            if release_marker(request) not in (matches[0]["body"] or ""):
+                raise PilotError("The existing draft does not belong to the requested source commit.")
+            return matches[0]
+        if len(releases) < 100:
+            return None
+        page += 1
+
+
+def prepare_draft():
+    token = secret("DRAFT_CREDENTIAL")
+    request = settings()
+    repository = request["destination"]
+    destination = private_repository(token, repository)
+    branch = quote(destination["default_branch"], safe="")
+    snapshot = github_request("api.github.com", token, f"/repos/{repository}/commits/{branch}")
+    commit, tree_sha = snapshot["sha"], snapshot["commit"]["tree"]["sha"]
+    if not re.fullmatch(GIT_SHA, commit) or not re.fullmatch(GIT_SHA, tree_sha):
+        raise PilotError("The private destination commit was invalid.")
+    tree = github_request("api.github.com", token, f"/repos/{repository}/git/trees/{tree_sha}?recursive=1")
+    if tree["truncated"] or [(item["path"], item["type"]) for item in tree["tree"]] != [("README.md", "blob")]:
+        raise PilotError("The private destination snapshot must contain only README.md.")
+    if os.environ.get("VERIFY_ONLY") == "true":
+        print("Private destination verified. Read-only check completed.")
+        return
+    if find_draft(token, request) is None:
+        draft = github_request(
+            "api.github.com", token, f"/repos/{repository}/releases",
+            data={
+                "tag_name": request["tag"],
+                "target_commitish": commit,
+                "name": f'AngelWings {request["tag"]}',
+                "draft": True,
+                "body": (
+                    f"{release_marker(request)}\n\n"
+                    "Four-platform build draft. Android uses development signing. "
+                    "The packages omit the application download credential."
+                ),
+            },
+        )
+        if draft["draft"] is not True or draft["tag_name"] != request["tag"]:
+            raise PilotError("The release API did not return the expected draft.")
+    print("Private draft is ready for package uploads.")
+
+
 def upload(platform):
     token = secret("DRAFT_CREDENTIAL")
-    repository, tag = settings(destination=REPOSITORY_NAME, draft_tag=r"ci-validation-[A-Za-z0-9.-]+")
-    destination = github_request("api.github.com", token, f"/repos/{repository}")
-    if destination["private"] is not True or destination["full_name"].lower() != repository.lower():
-        raise PilotError("The upload destination did not pass the privacy check.")
-    listing = github_request("api.github.com", token, f"/repos/{repository}/releases?per_page=100")
-    matches = [release for release in listing if release["tag_name"] == tag]
-    if len(matches) != 1 or matches[0]["draft"] is not True:
-        raise PilotError("The destination is not the configured validation draft.")
-    draft_id = int(matches[0]["id"])
-
+    request = settings()
+    repository = request["destination"]
+    private_repository(token, repository)
+    draft = find_draft(token, request)
+    if draft is None:
+        raise PilotError("The prepared private draft is unavailable.")
+    draft_id = int(draft["id"])
+    label = f'Source {request["revision"]}'
     assets = json.loads(MANIFEST.read_text(encoding="utf-8"))
     if len(assets) != PACKAGE_COUNTS[platform]:
         raise PilotError("The verified package count did not match this platform.")
     for asset in assets:
         path = SOURCE / asset
+        existing = next((item for item in draft["assets"] if item["name"] == path.name), None)
+        if existing:
+            if (existing["state"] != "uploaded" or existing["label"] != label or existing["size"] <= 0
+                    or not re.fullmatch(r"sha256:[a-f0-9]{64}", existing["digest"] or "")):
+                raise PilotError("A draft attachment already exists with an incompatible origin or digest.")
+            continue
         with path.open("rb") as handle:
             digest = "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
-        query = urlencode({"name": path.name})
+        query = urlencode({"name": path.name, "label": label})
         uploaded = github_request(
-            "uploads.github.com", token, f"/repos/{repository}/releases/{draft_id}/assets?{query}", path
+            "uploads.github.com", token, f"/repos/{repository}/releases/{draft_id}/assets?{query}", package=path
         )
-        if uploaded["state"] != "uploaded" or uploaded["size"] != path.stat().st_size or uploaded["digest"] != digest:
+        if (uploaded["state"] != "uploaded" or uploaded["size"] != path.stat().st_size
+                or uploaded["digest"] != digest or uploaded["label"] != label):
             raise PilotError("The uploaded package did not pass integrity verification.")
     print(f"Verified {len(assets)} package(s) on the private draft.")
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=("checkout", "build", "upload"))
+    operations = {
+        "initialize": initialize,
+        "verify-source": verify_source,
+        "prepare-draft": prepare_draft,
+        "checkout": checkout,
+        "build": build,
+        "upload": upload,
+    }
+    parser.add_argument("operation", choices=operations)
     parser.add_argument("platform", choices=PACKAGE_COUNTS, nargs="?")
     args = parser.parse_args()
     try:
-        if args.operation == "checkout":
-            checkout()
-        elif args.operation == "build":
-            build(args.platform)
+        if args.operation in {"build", "upload"}:
+            operations[args.operation](args.platform)
         else:
-            upload(args.platform)
+            operations[args.operation]()
     except PilotError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 1
