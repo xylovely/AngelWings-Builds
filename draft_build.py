@@ -7,8 +7,10 @@ import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -95,6 +97,19 @@ def render(value, expressions):
     return EXPRESSION.sub(replace, str(value))
 
 
+def finish_windows_dependency(directory, environment, output):
+    # The private workflow has already downloaded the archive. Extract its one
+    # executable to the package path without depending on Expand-Archive.
+    target = directory / "bin/mihomo/mihomo.exe"
+    with zipfile.ZipFile(directory / "m.zip") as archive:
+        executables = [entry for entry in archive.infolist() if not entry.is_dir() and entry.filename.endswith(".exe")]
+        if len(executables) != 1:
+            raise PilotError("The Windows dependency archive did not contain exactly one executable.")
+        with archive.open(executables[0]) as source, target.open("wb") as output_file:
+            shutil.copyfileobj(source, output_file)
+    private_command([str(target), "-v"], directory, environment, output)
+
+
 def build(platform):
     (version,) = settings(version=r"\d+\.\d+\.\d+")
     document = yaml.safe_load((SOURCE / ".github/workflows/build-release.yml").read_text(encoding="utf-8"))
@@ -160,6 +175,11 @@ def build(platform):
         except PilotError:
             # A line number is enough to locate a failing private shell command.
             failure_line = re.search(rb"(?m)^PILOT_FAILURE_LINE=(\d{1,4})\r?$", log.read_bytes())
+            if platform == "windows" and step.get("name") == "Bundle mihomo kernel" and (directory / "m.zip").is_file():
+                print("Retrying Windows dependency extraction from the downloaded archive.", flush=True)
+                with log.open("ab") as output:
+                    finish_windows_dependency(directory, environment, output)
+                continue
             if failure_line:
                 print(f"Private shell command failed at line {int(failure_line[1])}.", flush=True)
             raise
