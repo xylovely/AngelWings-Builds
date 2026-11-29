@@ -36,6 +36,7 @@ RELEASE_TAG = re.compile(r"v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:\
 SHA256 = r"[a-f0-9]{64}"
 PRODUCTION_LABEL = rf"Production source {GIT_SHA} / run [1-9]\d* / attempt [1-9]\d*"
 PRODUCTION_MANIFEST = re.compile(r"^<!-- production-build: (.+) -->$", re.MULTILINE)
+UNTAGGED_DRAFT = re.compile(r"untagged-[a-f0-9]{20}")
 
 
 class PilotError(Exception):
@@ -445,21 +446,33 @@ def asset_metadata(asset):
     return {field: asset[field] for field in ("id", "digest", "size")}
 
 
+def matches_draft_tag(release, request):
+    if release["tag_name"] == request["tag"]:
+        return True
+    # GitHub can assign a placeholder tag when editing an unpublished release.
+    body = release["body"] or ""
+    return (release["draft"] is True and UNTAGGED_DRAFT.fullmatch(release["tag_name"])
+            and release["name"] == f'AngelWings {request["tag"]}'
+            and release_marker(request) in body and PRODUCTION_MANIFEST.search(body) is not None)
+
+
 def find_draft(token, request):
-    repository, tag = request["destination"], request["tag"]
+    repository = request["destination"]
+    matches = []
     page = 1
     while True:
         releases = github_request("api.github.com", token, f"/repos/{repository}/releases?per_page=100&page={page}")
-        matches = [release for release in releases if release["tag_name"] == tag]
-        if matches:
-            if len(matches) != 1 or matches[0]["draft"] is not True:
-                raise PilotError("The release tag is already in use outside the build draft.")
-            if release_marker(request) not in (matches[0]["body"] or ""):
-                raise PilotError("The existing draft does not belong to the requested source commit.")
-            return matches[0]
+        matches.extend(release for release in releases if matches_draft_tag(release, request))
         if len(releases) < 100:
-            return None
+            break
         page += 1
+    if not matches:
+        return None
+    if len(matches) != 1 or matches[0]["draft"] is not True:
+        raise PilotError("The release tag is already in use outside the build draft.")
+    if release_marker(request) not in (matches[0]["body"] or ""):
+        raise PilotError("The existing draft does not belong to the requested source commit.")
+    return matches[0]
 
 
 def verify_destination_snapshot(token, repository, ref):
@@ -561,6 +574,7 @@ def publish():
 
     endpoint = f'/repos/{repository}/releases/{int(draft["id"])}'
     asset_endpoint = f"/repos/{repository}/releases/assets"
+    release_target = {"tag_name": request["tag"], "target_commitish": target}
     expected = production_package_names(request)
     prefix, label = production_identity(request)
     body = draft["body"] or ""
@@ -611,7 +625,8 @@ def publish():
             body = f"{body.rstrip()}\n\n{marker}"
         else:
             body = body[:previous_marker.start()] + marker + body[previous_marker.end():]
-        saved = github_request("api.github.com", token, endpoint, method="PATCH", data={"body": body})
+        saved = github_request("api.github.com", token, endpoint, method="PATCH",
+                               data={**release_target, "body": body})
         if saved["draft"] is not True or saved["body"] != body:
             raise PilotError("The production manifest could not be saved to the private draft.")
 
@@ -622,17 +637,18 @@ def publish():
                 method="PATCH", data={"name": name, "label": ""},
             )
     final_draft = github_request("api.github.com", token, endpoint)
+    if (final_draft["draft"] is not True or not matches_draft_tag(final_draft, request)
+            or final_draft["target_commitish"] != target or final_draft["body"] != body):
+        raise PilotError("The private draft changed before publication.")
     final_assets = draft_assets(token, endpoint)
-    if (final_draft["draft"] is not True or final_draft["tag_name"] != request["tag"]
-            or final_draft["target_commitish"] != target
-            or final_draft["body"] != body
-            or len(final_assets) != len(expected) or {asset["name"] for asset in final_assets} != expected
+    if (len(final_assets) != len(expected) or {asset["name"] for asset in final_assets} != expected
             or any(not verified_asset(asset, "") or asset_metadata(asset) != metadata[asset["name"]]
                    for asset in final_assets)):
         raise PilotError("The final attachments did not match the six verified production packages.")
     published = github_request(
         "api.github.com", token, endpoint, method="PATCH",
         data={
+            **release_target,
             "draft": False, "prerelease": False, "make_latest": "legacy",
             "body": f"{release_marker(request)}\n{marker}\n\n"
                     "Verified Windows, macOS, Android, and iOS packages. "
