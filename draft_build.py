@@ -202,6 +202,20 @@ def production_package_names(request, platform=None):
     return {f'AngelWings-{request["version"]}-{suffix}' for suffix in suffixes}
 
 
+def optional_package_names(request, platform=None):
+    return {f'AngelWings-{request["version"]}-windows-x64.update.json'} if platform in (None, "windows") else set()
+
+
+def valid_package_paths(paths, request, platform):
+    if not isinstance(paths, list) or any(
+        not isinstance(path, str) or not re.fullmatch(r"dist/[A-Za-z0-9.+_-]+", path) for path in paths
+    ):
+        return False
+    names = {Path(path).name for path in paths}
+    required = production_package_names(request, platform)
+    return len(names) == len(paths) and required <= names <= required | optional_package_names(request, platform)
+
+
 def production_settings(request, platform):
     token = secret("RELEASE_READ_TOKEN", r"github_pat_[A-Za-z0-9_]+")
     private_repository(token, request["destination"])
@@ -315,9 +329,7 @@ def build(platform):
     path_specs = [step["with"]["path"] for step in steps if step.get("uses", "").startswith("actions/upload-artifact@")]
     assets = render(path_specs[0], expressions).splitlines() if len(path_specs) == 1 else []
     assets = [asset.strip() for asset in assets if asset.strip()]
-    if len(assets) != PACKAGE_COUNTS[platform] or any(
-        not re.fullmatch(r"dist/[A-Za-z0-9.+_-]+", asset) for asset in assets
-    ) or len(set(assets)) != len(assets):
+    if not valid_package_paths(assets, request, platform):
         raise PilotError("The private workflow's package list did not match this platform.")
 
     env_expressions = dict(expressions)
@@ -334,8 +346,7 @@ def build(platform):
     ]
     if production:
         required = {key: value for key, value in release_values.items() if key != "ANDROID_RELEASE_CERT_SHA256"}
-        if ({Path(asset).name for asset in assets} != production_package_names(request, platform)
-                or not any(required.items() <= environment.items() for environment in step_environments)):
+        if not any(required.items() <= environment.items() for environment in step_environments):
             raise PilotError("The private workflow does not support this platform's production packages.")
     run_private_steps(platform, run_steps, step_environments, expressions, job_environment)
 
@@ -548,8 +559,8 @@ def upload(platform):
     prefix, label = production_identity(request) if production else ("", f'Source {request["revision"]}')
     current = draft_assets(token, f"/repos/{repository}/releases/{draft_id}") if production else draft["assets"]
     assets = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    if len(assets) != PACKAGE_COUNTS[platform]:
-        raise PilotError("The verified package count did not match this platform.")
+    if not valid_package_paths(assets, request, platform):
+        raise PilotError("The verified packages did not match this platform.")
     for asset in assets:
         path = SOURCE / asset
         name = prefix + path.name
@@ -594,6 +605,7 @@ def publish():
     asset_endpoint = f"/repos/{repository}/releases/assets"
     release_target = {"tag_name": request["tag"], "target_commitish": target}
     expected = production_package_names(request)
+    allowed = expected | optional_package_names(request)
     prefix, label = production_identity(request)
     body = draft["body"] or ""
     previous_marker = PRODUCTION_MANIFEST.search(body)
@@ -610,26 +622,27 @@ def publish():
     for asset in draft_assets(token, endpoint):
         name, asset_label = asset["name"], asset["label"] or ""
         candidate = name.removeprefix(prefix)
-        recorded = (name in expected and verified_asset(asset, "")
+        recorded = (name in allowed and verified_asset(asset, "")
                     and previous_assets.get(name) == asset_metadata(asset))
-        if (candidate in expected and verified_asset(asset, label)) or (recorded and previous_label == label):
+        if (candidate in allowed and verified_asset(asset, label)) or (recorded and previous_label == label):
             if candidate in approved:
                 raise PilotError("A production package was staged more than once.")
             approved[candidate] = asset
             continue
-        if recorded or (name in expected and verified_asset(asset, f'Source {request["revision"]}')):
+        if recorded or (name in allowed and verified_asset(asset, f'Source {request["revision"]}')):
             obsolete.append(asset)
             continue
         stage = re.fullmatch(r"aw-production-([1-9]\d*)-([1-9]\d*)-(.+)", name)
         prior = re.fullmatch(PRODUCTION_LABEL, asset_label)
         if (prior and asset_label.startswith(source_label_prefix)
-                and (name in expected or (stage and stage[3] in expected and
+                and (name in allowed or (stage and stage[3] in allowed and
                      asset_label.endswith(f" / run {stage[1]} / attempt {stage[2]}")))):
             obsolete.append(asset)
             continue
         raise PilotError("The private draft contains an attachment with unknown provenance.")
-    if approved.keys() != expected:
-        raise PilotError("All six packages must be verified in the same production attempt before publication.")
+    if not expected <= approved.keys():
+        raise PilotError("All required packages must be verified in the same production attempt before publication.")
+    expected = set(approved)
 
     for asset in obsolete:
         github_request("api.github.com", token, f'{asset_endpoint}/{int(asset["id"])}', method="DELETE")
@@ -662,7 +675,7 @@ def publish():
     if (len(final_assets) != len(expected) or {asset["name"] for asset in final_assets} != expected
             or any(not verified_asset(asset, "") or asset_metadata(asset) != metadata[asset["name"]]
                    for asset in final_assets)):
-        raise PilotError("The final attachments did not match the six verified production packages.")
+        raise PilotError("The final attachments did not match the verified production artifacts.")
     published = github_request(
         "api.github.com", token, endpoint, method="PATCH",
         data={
@@ -675,7 +688,7 @@ def publish():
     )
     if published["draft"] is not False or published["tag_name"] != request["tag"]:
         raise PilotError("The release API did not confirm publication.")
-    print("Published the six verified packages to the private release repository.")
+    print("Published the verified artifacts to the private release repository.")
 
 
 def main():

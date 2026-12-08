@@ -183,7 +183,7 @@ jobs:
           private-key: ${{ secrets.DRAFT_UPLOAD_APP_PRIVATE_KEY }}
           repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
           permission-contents: write
-      - name: Verify the six private release assets and publish
+      - name: Verify the private release assets and publish
         run: python draft_build.py publish
         env:
           DRAFT_CREDENTIAL: ${{ steps.release-token.outputs.token }}

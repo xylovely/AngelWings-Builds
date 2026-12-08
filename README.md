@@ -21,6 +21,7 @@ variable. The download token must have read-only access to the private release
 repository. Use the same Android keystore and fingerprint for future releases.
 
 Production jobs stage separately named attachments on the private draft. The
-publisher checks all six from the same run attempt, replaces the validation
-attachments, checks the final names and hashes, and publishes the draft. Rerun
-all jobs if a production attempt needs to be retried.
+publisher verifies that the required packages and any Windows update index came
+from the same run attempt. It replaces the validation attachments, checks the
+final names and hashes, and publishes the draft. Rerun all jobs if a production
+attempt needs to be retried.
