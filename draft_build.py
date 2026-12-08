@@ -455,7 +455,7 @@ def production_identity(request):
     return f"aw-production-{run}-{attempt}-", f'Production source {request["revision"]} / run {run} / attempt {attempt}'
 
 
-def draft_assets(token, endpoint):
+def release_assets(token, endpoint):
     assets = []
     page = 1
     while True:
@@ -485,7 +485,7 @@ def matches_draft_tag(release, request):
             and release_marker(request) in body and PRODUCTION_MANIFEST.search(body) is not None)
 
 
-def find_draft(token, request):
+def find_release(token, request):
     repository = request["destination"]
     matches = []
     page = 1
@@ -497,11 +497,18 @@ def find_draft(token, request):
         page += 1
     if not matches:
         return None
-    if len(matches) != 1 or matches[0]["draft"] is not True:
+    if len(matches) != 1:
         raise PilotError("The release tag is already in use outside the build draft.")
     if release_marker(request) not in (matches[0]["body"] or ""):
-        raise PilotError("The existing draft does not belong to the requested source commit.")
+        raise PilotError("The existing release does not belong to the requested source commit.")
     return matches[0]
+
+
+def find_draft(token, request):
+    release = find_release(token, request)
+    if release is not None and release["draft"] is not True:
+        raise PilotError("The release tag is already in use outside the build draft.")
+    return release
 
 
 def verify_destination_snapshot(token, repository, ref):
@@ -515,6 +522,43 @@ def verify_destination_snapshot(token, repository, ref):
     return commit
 
 
+def verify_release_assets(token, endpoint, metadata):
+    assets = release_assets(token, endpoint)
+    if (len(assets) != len(metadata) or {asset["name"] for asset in assets} != metadata.keys()
+            or any(not verified_asset(asset, "") or asset_metadata(asset) != metadata[asset["name"]]
+                   for asset in assets)):
+        raise PilotError("The release attachments do not match the verified production artifacts.")
+
+
+def verify_published_release(token, request, release):
+    body = release["body"] or ""
+    markers = PRODUCTION_MANIFEST.findall(body)
+    if (release["draft"] is not False or release["prerelease"] is not False
+            or release["tag_name"] != request["tag"] or release_marker(request) not in body.splitlines()
+            or len(markers) != 1):
+        raise PilotError("The published release does not have a verified production record for this request.")
+    try:
+        manifest = json.loads(markers[0])
+        label, assets = manifest["label"], manifest["assets"]
+    except (ValueError, TypeError, KeyError):
+        raise PilotError("The published release has an invalid production record.") from None
+    required = production_package_names(request)
+    if (not isinstance(label, str) or not re.fullmatch(PRODUCTION_LABEL, label)
+            or not label.startswith(f'Production source {request["revision"]} /')
+            or not isinstance(assets, dict)
+            or not required <= assets.keys() <= required | optional_package_names(request)):
+        raise PilotError("The published release has an invalid production record.")
+
+    repository = request["destination"]
+    target = release["target_commitish"]
+    if (not isinstance(target, str) or not re.fullmatch(GIT_SHA, target)
+            or tag_commit(token, repository, request["tag"]) != target):
+        raise PilotError("The published tag does not match the verified private snapshot.")
+    if verify_destination_snapshot(token, repository, target) != target:
+        raise PilotError("The published destination snapshot did not match the tag.")
+    verify_release_assets(token, f'/repos/{repository}/releases/{int(release["id"])}', assets)
+
+
 def prepare_draft():
     token = secret("DRAFT_CREDENTIAL")
     request = settings()
@@ -524,7 +568,14 @@ def prepare_draft():
     if os.environ.get("VERIFY_ONLY") == "true":
         print("Private destination verified. Read-only check completed.")
         return
-    if find_draft(token, request) is None:
+    release = find_release(token, request)
+    build_required = release is None or release["draft"] is True
+    if not build_required:
+        if not request["production"]:
+            raise PilotError("The release tag is already in use outside the build draft.")
+        verify_published_release(token, request, release)
+        print("The production release for this request is already published. All attachments verified.")
+    elif release is None:
         notes = (
             "A production build is staging its packages for verification."
             if request["production"]
@@ -543,7 +594,11 @@ def prepare_draft():
         )
         if draft["draft"] is not True or draft["tag_name"] != request["tag"]:
             raise PilotError("The release API did not return the expected draft.")
-    print("Private draft is ready for package uploads.")
+    if build_required:
+        print("Private draft is ready for package uploads.")
+    if outputs := os.environ.get("GITHUB_OUTPUT"):
+        with open(outputs, "a", encoding="utf-8") as output:
+            output.write(f"build_required={'true' if build_required else 'false'}\n")
 
 
 def upload(platform):
@@ -557,7 +612,7 @@ def upload(platform):
     draft_id = int(draft["id"])
     production = request["production"]
     prefix, label = production_identity(request) if production else ("", f'Source {request["revision"]}')
-    current = draft_assets(token, f"/repos/{repository}/releases/{draft_id}") if production else draft["assets"]
+    current = release_assets(token, f"/repos/{repository}/releases/{draft_id}") if production else draft["assets"]
     assets = json.loads(MANIFEST.read_text(encoding="utf-8"))
     if not valid_package_paths(assets, request, platform):
         raise PilotError("The verified packages did not match this platform.")
@@ -619,7 +674,7 @@ def publish():
 
     approved = {}
     obsolete = []
-    for asset in draft_assets(token, endpoint):
+    for asset in release_assets(token, endpoint):
         name, asset_label = asset["name"], asset["label"] or ""
         candidate = name.removeprefix(prefix)
         recorded = (name in allowed and verified_asset(asset, "")
@@ -642,7 +697,6 @@ def publish():
         raise PilotError("The private draft contains an attachment with unknown provenance.")
     if not expected <= approved.keys():
         raise PilotError("All required packages must be verified in the same production attempt before publication.")
-    expected = set(approved)
 
     for asset in obsolete:
         github_request("api.github.com", token, f'{asset_endpoint}/{int(asset["id"])}', method="DELETE")
@@ -671,11 +725,7 @@ def publish():
     if (final_draft["draft"] is not True or not matches_draft_tag(final_draft, request)
             or final_draft["target_commitish"] != target or final_draft["body"] != body):
         raise PilotError("The private draft changed before publication.")
-    final_assets = draft_assets(token, endpoint)
-    if (len(final_assets) != len(expected) or {asset["name"] for asset in final_assets} != expected
-            or any(not verified_asset(asset, "") or asset_metadata(asset) != metadata[asset["name"]]
-                   for asset in final_assets)):
-        raise PilotError("The final attachments did not match the verified production artifacts.")
+    verify_release_assets(token, endpoint, metadata)
     published = github_request(
         "api.github.com", token, endpoint, method="PATCH",
         data={

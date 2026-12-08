@@ -45,6 +45,8 @@ jobs:
       (github.triggering_actor == github.repository_owner || github.triggering_actor == github.actor)
     runs-on: ubuntu-latest
     timeout-minutes: 8
+    outputs:
+      build_required: ${{ steps.draft.outputs.build_required }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -77,6 +79,7 @@ jobs:
           repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
           permission-contents: write
       - name: Verify the private destination or prepare the release draft
+        id: draft
         run: python draft_build.py prepare-draft
         env:
           DRAFT_CREDENTIAL: ${{ steps.draft-token.outputs.token }}
@@ -84,7 +87,7 @@ jobs:
 
   build:
     needs: prepare
-    if: ${{ !inputs.verify_only }}
+    if: ${{ !inputs.verify_only && needs.prepare.outputs.build_required == 'true' }}
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || (matrix.platform == 'android' || matrix.platform == 'analyze') && 'ubuntu-latest' || 'macos-latest' }}
     timeout-minutes: 45
@@ -161,7 +164,7 @@ jobs:
 
   publish:
     needs: [prepare, build]
-    if: success() && inputs.production
+    if: success() && inputs.production && needs.prepare.outputs.build_required == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:

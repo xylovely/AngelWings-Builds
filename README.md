@@ -25,3 +25,7 @@ publisher verifies that the required packages and any Windows update index came
 from the same run attempt. It replaces the validation attachments, checks the
 final names and hashes, and publishes the draft. Rerun all jobs if a production
 attempt needs to be retried.
+
+If a production request repeats an already published tag for the same source
+commit, the workflow verifies the destination tag and published attachment
+hashes, then finishes during preparation.
