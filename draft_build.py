@@ -86,6 +86,11 @@ def initialize():
         "build": tag[2] or "1",
         "production": production,
     }
+    if production:
+        notes = payload.get("notes", "")
+        if not isinstance(notes, str):
+            raise PilotError("The release notes in the encrypted request are invalid.")
+        request["notes"] = notes.strip()
     descriptor = os.open(SETTINGS, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as output:
         json.dump(request, output)
@@ -570,6 +575,8 @@ def prepare_draft():
         return
     release = find_release(token, request)
     build_required = release is None or release["draft"] is True
+    if build_required and request["production"] and not request["notes"]:
+        raise PilotError("Resubmit the production request with generated release notes.")
     if not build_required:
         if not request["production"]:
             raise PilotError("The release tag is already in use outside the build draft.")
@@ -731,7 +738,7 @@ def publish():
         data={
             **release_target,
             "draft": False, "prerelease": False, "make_latest": "legacy",
-            "body": f"{release_marker(request)}\n{marker}\n\n"
+            "body": f"{release_marker(request)}\n{marker}\n\n{request['notes']}\n\n"
                     "Verified Windows, macOS, Android, and iOS packages. "
                     "The Android APK uses the distribution certificate. The iOS IPA is for sideloading.",
         },

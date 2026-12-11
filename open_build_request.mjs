@@ -2,7 +2,7 @@ import { createDecipheriv } from 'node:crypto';
 
 const key = process.env.BUILD_REQUEST_KEY ?? '';
 const input = process.env.BUILD_REQUEST ?? '';
-if (!/^[a-f0-9]{64}$/.test(key) || !/^[A-Za-z0-9_-]{30,512}$/.test(input)) {
+if (!/^[a-f0-9]{64}$/.test(key) || !/^[A-Za-z0-9_-]{30,65535}$/.test(input)) {
   process.exit(1);
 }
 try {
