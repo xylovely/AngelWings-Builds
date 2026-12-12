@@ -10,6 +10,8 @@ import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.request
 import zipfile
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -22,6 +24,8 @@ PACKAGE_SUFFIXES = {
     "ios": ("ios-sideload.ipa",),
 }
 PACKAGE_COUNTS = {platform: len(suffixes) for platform, suffixes in PACKAGE_SUFFIXES.items()}
+MACOS_SLICES = {"macos-amd64": "amd64", "macos-arm64": "arm64"}
+SLICE_NAME = re.compile(r"aw-macos-([1-9]\d*)-([1-9]\d*)-(amd64|arm64)")
 ANDROID_SIGNING_SECRETS = (
     "ANDROID_KEYSTORE_B64", "ANDROID_STORE_PASSWORD", "ANDROID_KEY_ALIAS", "ANDROID_KEY_PASSWORD",
 )
@@ -328,6 +332,16 @@ def analyze():
 
 def build(platform):
     request, jobs, expressions = load_private_workflow()
+    if platform in MACOS_SLICES:
+        # Older source tags build their own universal binary on macOS.
+        if "macos-core" not in jobs:
+            print("This tag builds the kernel locally.")
+            return
+        arch = MACOS_SLICES[platform]
+        steps = [step for step in jobs["macos-core"]["steps"] if "run" in step]
+        run_private_steps(platform, steps, [{} for _ in steps], {**expressions, "matrix.arch": arch}, {})
+        return
+    draft_token = secret("DRAFT_CREDENTIAL") if platform == "macos" and "macos-core" in jobs else None
     production = request["production"]
     release_values = production_settings(request, platform) if production else {}
     job = jobs[platform]
@@ -357,7 +371,12 @@ def build(platform):
         required = {key: value for key, value in release_values.items() if key != "ANDROID_RELEASE_CERT_SHA256"}
         if not any(required.items() <= environment.items() for environment in step_environments):
             raise PilotError("The private workflow does not support this platform's production packages.")
-    run_private_steps(platform, run_steps, step_environments, expressions, job_environment)
+    before_step = {}
+    if draft_token:
+        if sum(step.get("id") == "merge_macos_core" for step in run_steps) != 1:
+            raise PilotError("The macOS workflow is missing its universal merge step.")
+        before_step["merge_macos_core"] = lambda: collect_macos_slices(draft_token, request)
+    run_private_steps(platform, run_steps, step_environments, expressions, job_environment, before_step=before_step)
 
     for asset in assets:
         path = SOURCE / asset
@@ -370,7 +389,7 @@ def build(platform):
     print("Platform packages verified.")
 
 
-def run_private_steps(platform, run_steps, step_environments, expressions, job_environment):
+def run_private_steps(platform, run_steps, step_environments, expressions, job_environment, *, before_step=None):
     bash = "bash"
     if os.name == "nt":
         git_bash = Path(os.environ["ProgramFiles"]) / "Git/bin/bash.exe"
@@ -381,10 +400,12 @@ def run_private_steps(platform, run_steps, step_environments, expressions, job_e
         print(f"Executing private build step {index}.", flush=True)
         if "if" in step:
             raise PilotError("Conditional private build steps are unsupported in this validation.")
+        if before_step and step.get("id") in before_step:
+            before_step[step["id"]]()
         environment = {
             key: value
             for key, value in os.environ.items()
-            if key not in {"GITHUB_TOKEN", "GH_TOKEN", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
+            if key not in {"GITHUB_TOKEN", "GH_TOKEN", "DRAFT_CREDENTIAL", "GITHUB_ENV", "GITHUB_OUTPUT", "GITHUB_PATH",
                            "GITHUB_STEP_SUMMARY", "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
                            "RELEASE_READ_TOKEN", "ANDROID_RELEASE_CERT_SHA256", *ANDROID_SIGNING_SECRETS}
         }
@@ -421,7 +442,7 @@ def run_private_steps(platform, run_steps, step_environments, expressions, job_e
             raise
 
 
-def github_request(host, token, endpoint, *, package=None, data=None, method="GET", missing_ok=False):
+def github_request(host, token, endpoint, *, package=None, data=None, method="GET", missing_ok=False, download=None):
     connection = http.client.HTTPSConnection(host, timeout=180)
     headers = {
         "Authorization": f"Bearer {token}",
@@ -430,6 +451,19 @@ def github_request(host, token, endpoint, *, package=None, data=None, method="GE
         "User-Agent": "private-draft-build",
     }
     try:
+        if download is not None:
+            headers["Accept"] = "application/octet-stream"
+            connection.request("GET", endpoint, headers=headers)
+            with connection.getresponse() as response, download.open("xb") as output:
+                if response.status == 200:
+                    shutil.copyfileobj(response, output)
+                elif response.status == 302 and response.getheader("Location", "").startswith("https://"):
+                    # Never forward the installation token to the signed download URL.
+                    with urllib.request.urlopen(response.getheader("Location"), timeout=180) as stream:
+                        shutil.copyfileobj(stream, output)
+                else:
+                    raise PilotError("A private macOS component could not be downloaded.")
+            return
         if package is not None:
             headers.update({"Content-Type": "application/octet-stream", "Content-Length": str(package.stat().st_size)})
             with package.open("rb") as contents:
@@ -456,11 +490,16 @@ def release_marker(request):
     return f'<!-- draft-build-source:{request["revision"]} -->'
 
 
-def production_identity(request):
+def run_identity():
     run = os.environ.get("GITHUB_RUN_ID", "")
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
     if not all(re.fullmatch(r"[1-9]\d*", value) for value in (run, attempt)):
-        raise PilotError("The production run could not be identified.")
+        raise PilotError("The build run could not be identified.")
+    return run, attempt
+
+
+def production_identity(request):
+    run, attempt = run_identity()
     return f"aw-production-{run}-{attempt}-", f'Production source {request["revision"]} / run {run} / attempt {attempt}'
 
 
@@ -568,6 +607,52 @@ def verify_published_release(token, request, release):
     verify_release_assets(token, f'/repos/{repository}/releases/{int(release["id"])}', assets)
 
 
+def slice_label(request, run, attempt):
+    return f'macOS source {request["revision"]} / run {run} / attempt {attempt}'
+
+
+def package_digest(path):
+    with path.open("rb") as handle:
+        return "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+
+
+def collect_macos_slices(token, request):
+    repository = request["destination"]
+    private_repository(token, repository)
+    draft = find_draft(token, request)
+    if draft is None:
+        raise PilotError("The private macOS draft is unavailable.")
+    endpoint = f'/repos/{repository}/releases/{int(draft["id"])}'
+    run, attempt = run_identity()
+    label = slice_label(request, run, attempt)
+    expected = {f"aw-macos-{run}-{attempt}-{arch}": arch for arch in MACOS_SLICES.values()}
+    # Flutter and both Go jobs start together. Only wait for outstanding uploads.
+    deadline = time.monotonic() + 15 * 60
+    while True:
+        assets = {item["name"]: item for item in release_assets(token, endpoint)}
+        if all(name in assets and assets[name]["state"] == "uploaded" for name in expected):
+            break
+        if time.monotonic() >= deadline:
+            raise PilotError("Timed out waiting for macOS components. Retry the full build.")
+        time.sleep(10)
+
+    target = SOURCE / "bin/mihomo"
+    target.mkdir(parents=True, exist_ok=True)
+    for name, arch in expected.items():
+        asset = assets[name]
+        if not verified_asset(asset, label):
+            raise PilotError("A macOS component has invalid provenance.")
+        path = target / f"mihomo-{arch}"
+        github_request("api.github.com", token, f'/repos/{repository}/releases/assets/{int(asset["id"])}',
+                       download=path)
+        if path.stat().st_size != asset["size"] or package_digest(path) != asset["digest"]:
+            raise PilotError("A macOS component failed integrity verification.")
+    for name in expected:
+        github_request("api.github.com", token, f'/repos/{repository}/releases/assets/{int(assets[name]["id"])}',
+                       method="DELETE")
+    print("Verified and removed both temporary macOS components from the private draft.", flush=True)
+
+
 def prepare_draft():
     token = secret("DRAFT_CREDENTIAL")
     request = settings()
@@ -605,6 +690,13 @@ def prepare_draft():
         )
         if draft["draft"] is not True or draft["tag_name"] != request["tag"]:
             raise PilotError("The release API did not return the expected draft.")
+    else:
+        # The workflow concurrency group serializes runs. Clean up interrupted transfers.
+        for asset in release_assets(token, f'/repos/{repository}/releases/{int(release["id"])}'):
+            match = SLICE_NAME.fullmatch(asset["name"])
+            if match and asset["label"] == slice_label(request, match[1], match[2]):
+                github_request("api.github.com", token, f'/repos/{repository}/releases/assets/{int(asset["id"])}',
+                               method="DELETE")
     if build_required:
         print("Private draft is ready for package uploads.")
     if outputs := os.environ.get("GITHUB_OUTPUT"):
@@ -614,6 +706,8 @@ def prepare_draft():
 
 def upload(platform):
     token = secret("DRAFT_CREDENTIAL")
+    if platform in MACOS_SLICES and "macos-core" not in load_private_workflow()[1]:
+        return
     request = settings()
     repository = request["destination"]
     private_repository(token, repository)
@@ -622,22 +716,28 @@ def upload(platform):
         raise PilotError("The prepared private draft is unavailable.")
     draft_id = int(draft["id"])
     production = request["production"]
-    prefix, label = production_identity(request) if production else ("", f'Source {request["revision"]}')
     current = release_assets(token, f"/repos/{repository}/releases/{draft_id}") if production else draft["assets"]
-    assets = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    if not valid_package_paths(assets, request, platform):
-        raise PilotError("The verified packages did not match this platform.")
-    for asset in assets:
-        path = SOURCE / asset
-        name = prefix + path.name
+    if platform in MACOS_SLICES:
+        run, attempt = run_identity()
+        arch = MACOS_SLICES[platform]
+        label = slice_label(request, run, attempt)
+        packages = {f"aw-macos-{run}-{attempt}-{arch}": SOURCE / f"bin/mihomo/mihomo-{arch}"}
+    else:
+        prefix, label = production_identity(request) if production else ("", f'Source {request["revision"]}')
+        assets = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        if not valid_package_paths(assets, request, platform):
+            raise PilotError("The verified packages did not match this platform.")
+        packages = {prefix + Path(asset).name: SOURCE / asset for asset in assets}
+    for name, path in packages.items():
+        if not path.resolve().is_relative_to(SOURCE.resolve()) or not path.is_file() or not path.stat().st_size:
+            raise PilotError("A required upload is missing.")
         existing = next((item for item in current if item["name"] == name), None)
         if existing:
             if not verified_asset(existing, label):
                 raise PilotError("A draft attachment already exists with an incompatible origin or digest.")
-            if not production:
+            if not production and platform not in MACOS_SLICES:
                 continue
-        with path.open("rb") as handle:
-            digest = "sha256:" + hashlib.file_digest(handle, "sha256").hexdigest()
+        digest = package_digest(path)
         if existing:
             if existing["digest"] != digest or existing["size"] != path.stat().st_size:
                 raise PilotError("A production attachment did not match the local package.")
@@ -649,7 +749,7 @@ def upload(platform):
         if (uploaded["name"] != name or uploaded["state"] != "uploaded" or uploaded["size"] != path.stat().st_size
                 or uploaded["digest"] != digest or uploaded["label"] != label):
             raise PilotError("The uploaded package did not pass integrity verification.")
-    print(f"Verified {len(assets)} package(s) on the private draft.")
+    print(f"Verified {len(packages)} package(s) on the private draft.")
 
 
 def publish():
@@ -765,7 +865,7 @@ def main():
         "publish": publish,
     }
     parser.add_argument("operation", choices=operations)
-    parser.add_argument("platform", choices=PACKAGE_COUNTS, nargs="?")
+    parser.add_argument("platform", choices=[*PACKAGE_COUNTS, *MACOS_SLICES], nargs="?")
     args = parser.parse_args()
     try:
         if args.operation in {"build", "upload"}:

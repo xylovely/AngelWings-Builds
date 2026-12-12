@@ -89,13 +89,18 @@ jobs:
     needs: prepare
     if: ${{ !inputs.verify_only && needs.prepare.outputs.build_required == 'true' }}
     name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || (matrix.platform == 'android' || matrix.platform == 'analyze') && 'ubuntu-latest' || 'macos-latest' }}
+    runs-on: ${{ matrix.platform == 'windows' && 'windows-latest' || (matrix.platform == 'macos' || matrix.platform == 'ios') && 'macos-latest' || 'ubuntu-latest' }}
     timeout-minutes: 45
     environment: ${{ inputs.production && 'production' || 'draft' }}
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.platform == 'all' && (inputs.production && '["windows","macos","android","ios","analyze"]' || '["windows","macos","android","ios"]') || format('["{0}"]', inputs.platform)) }}
+        platform: >-
+          ${{ fromJSON(inputs.platform == 'all' &&
+            (inputs.production && '["macos-amd64","macos-arm64","macos","ios","windows","android","analyze"]' ||
+              '["macos-amd64","macos-arm64","macos","ios","windows","android"]') ||
+            inputs.platform == 'macos' && '["macos-amd64","macos-arm64","macos"]' ||
+            format('["{0}"]', inputs.platform)) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -126,6 +131,7 @@ jobs:
           chmod +x "$tools_dir/unzip"
           cygpath -w "$tools_dir" >> "$GITHUB_PATH"
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        if: ${{ !startsWith(matrix.platform, 'macos-') }}
         with:
           channel: stable
           cache: false
@@ -152,16 +158,6 @@ jobs:
       - name: Analyze and test the production source
         if: matrix.platform == 'analyze'
         run: python draft_build.py analyze
-      - name: Build and verify the platform packages
-        if: matrix.platform != 'analyze'
-        run: python draft_build.py build ${{ matrix.platform }}
-        env:
-          RELEASE_READ_TOKEN: ${{ inputs.production && secrets.RELEASE_READ_TOKEN || '' }}
-          ANDROID_RELEASE_CERT_SHA256: ${{ inputs.production && matrix.platform == 'android' && vars.ANDROID_RELEASE_CERT_SHA256 || '' }}
-          ANDROID_KEYSTORE_B64: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEYSTORE_B64 || '' }}
-          ANDROID_STORE_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_STORE_PASSWORD || '' }}
-          ANDROID_KEY_ALIAS: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
-          ANDROID_KEY_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
       - name: Obtain a private draft token
         if: matrix.platform != 'analyze'
         id: draft-token
@@ -171,6 +167,17 @@ jobs:
           private-key: ${{ secrets.DRAFT_UPLOAD_APP_PRIVATE_KEY }}
           repositories: ${{ secrets.DRAFT_BUILD_DESTINATION_REPOSITORY }}
           permission-contents: write
+      - name: Build and verify the platform packages
+        if: matrix.platform != 'analyze'
+        run: python draft_build.py build ${{ matrix.platform }}
+        env:
+          DRAFT_CREDENTIAL: ${{ matrix.platform == 'macos' && steps.draft-token.outputs.token || '' }}
+          RELEASE_READ_TOKEN: ${{ inputs.production && !startsWith(matrix.platform, 'macos-') && secrets.RELEASE_READ_TOKEN || '' }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ inputs.production && matrix.platform == 'android' && vars.ANDROID_RELEASE_CERT_SHA256 || '' }}
+          ANDROID_KEYSTORE_B64: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEYSTORE_B64 || '' }}
+          ANDROID_STORE_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_STORE_PASSWORD || '' }}
+          ANDROID_KEY_ALIAS: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_ALIAS || '' }}
+          ANDROID_KEY_PASSWORD: ${{ inputs.production && matrix.platform == 'android' && secrets.ANDROID_KEY_PASSWORD || '' }}
       - name: Upload verified packages to the private draft
         if: matrix.platform != 'analyze'
         run: python draft_build.py upload ${{ matrix.platform }}

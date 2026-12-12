@@ -13,6 +13,14 @@ GitHub Apps grant access to one repository each and issue short-lived tokens.
 Compiler output stays on the runner, and the workflow does not create Actions
 artifacts or caches.
 
+For source tags with a `macos-core` job, two Linux runners cross-compile the
+Intel and Apple Silicon kernels while the Mac builds the Flutter app. The
+private draft temporarily holds the two binaries for this commit, run and
+attempt. The Mac checks their sizes and SHA-256 digests, removes the temporary
+attachments and merges the binaries before signing. The next preparation of
+the same draft removes interrupted transfers. Retry all jobs together for
+macOS. Older tags keep their original build steps.
+
 Configure a GitHub Actions environment named `production` that permits
 deployments from `main` only. Set `RELEASE_READ_TOKEN`, `ANDROID_KEYSTORE_B64`,
 `ANDROID_STORE_PASSWORD`, `ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD` as
