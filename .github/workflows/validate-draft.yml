@@ -110,6 +110,21 @@ jobs:
         with:
           go-version: '1.26.11'
           cache: false
+      - name: Provide unzip for Flutter on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if command -v unzip >/dev/null 2>&1; then exit 0; fi
+          tools_dir="$(mktemp -d)"
+          cat > "$tools_dir/unzip" <<'SH'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          # Match the Flutter action's unzip -q -o ARCHIVE -d DIRECTORY call.
+          [[ $# == 5 && $1 == -q && $2 == -o && $4 == -d ]]
+          exec "$(cygpath -u "$WINDIR")/System32/tar.exe" -xf "$(cygpath -w "$3")" -C "$(cygpath -w "$5")"
+          SH
+          chmod +x "$tools_dir/unzip"
+          cygpath -w "$tools_dir" >> "$GITHUB_PATH"
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
         with:
           channel: stable
