@@ -293,19 +293,23 @@ def load_private_workflow():
     if not workflow.is_file():
         workflow = workflow.with_name("build-release.yml")
     document = yaml.safe_load(workflow.read_text(encoding="utf-8"))
-    configuration = document["env"]
     expressions = {
         "needs.meta.outputs.version": request["version"],
         "needs.meta.outputs.build": request["build"],
         "needs.meta.outputs.publish": str(request["production"]).lower(),
         "needs.meta.outputs.publish == 'true' && vars.ANDROID_RELEASE_CERT_SHA256 || ''": "",
-        "env.MIHOMO_REPO": str(configuration["MIHOMO_REPO"]),
-        "env.MIHOMO_VERSION": str(configuration["MIHOMO_VERSION"]),
     }
-    if not re.fullmatch(REPOSITORY_NAME, expressions["env.MIHOMO_REPO"]) or not re.fullmatch(
-        r"v\d+\.\d+\.\d+", expressions["env.MIHOMO_VERSION"]
-    ):
+    # Only older workflows download a prebuilt kernel using these settings.
+    configuration = document.get("env", {})
+    if not isinstance(configuration, dict):
         raise PilotError("The source build settings are unsupported.")
+    if "MIHOMO_REPO" in configuration or "MIHOMO_VERSION" in configuration:
+        repository = configuration.get("MIHOMO_REPO", "")
+        version = configuration.get("MIHOMO_VERSION", "")
+        if (not isinstance(repository, str) or not re.fullmatch(REPOSITORY_NAME, repository)
+                or not isinstance(version, str) or not re.fullmatch(r"v\d+\.\d+\.\d+", version)):
+            raise PilotError("The source build settings are unsupported.")
+        expressions.update({"env.MIHOMO_REPO": repository, "env.MIHOMO_VERSION": version})
     return request, document["jobs"], expressions
 
 
